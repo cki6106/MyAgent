@@ -1,0 +1,56 @@
+"""Minimal Supertonic TTS test."""
+import os
+import time
+import shutil, subprocess, sys
+from supertonic import TTS
+
+
+def init_tts():
+    print("Loading model (first run downloads ~400MB)...")
+    t0 = time.time()
+    tts = TTS(auto_download=True)  # Set to False to use CPU (not recommended for large models)
+    load_time = time.time() - t0
+    print(f"Model loaded in {load_time:.1f}s")
+    return tts
+
+
+# Startup greeting text per agent (Korean "dingdong" — a friendly chime)
+msg_string0 = "딩동"
+msg_string1 = "안녕하세요, 이것은 테스트입니다. 오늘 날씨가 참 좋네요. 웹사이트 주소는 https://www.example.com 입니다. 오늘 아침에 일어나서 창문을 열고 깊게 숨을 들이마신 뒤, 커피를 한 모금 마시며 창밖을 바라보니, 도심의 소음 속에서도 새들의 지저귐이 조용히 들려와서 기분이 참 좋아졌다."
+
+msg_string2 = "What are the strategic implications of quantum computing on cybersecurity?"
+
+def test_audio(tts):
+
+    style = tts.get_voice_style("F4")   # F1 명료, 8, 1.05 / F2 아나, 8, 1.05 / F3 x, 8, 1.05 / F4 영어, 8, 1.05 / F5 저음, 8, 0.95
+
+    print("Synthesizing...")
+    t0 = time.time()
+    wav, duration = tts.synthesize(
+        msg_string1,
+        voice_style=style,  # M1~5, F1~5
+        total_steps=12,  #  5-12 
+        speed=0.95,     #1.05,     # 0.7 ~ 2.0
+        lang="na",      # total 31,  ko,en, na
+    )
+    synth_time = time.time() - t0
+    print(f"Synthesized {duration[0]:.2f}s of audio in {synth_time:.2f}s")
+    print(f"RTF: {synth_time / duration[0]:.3f}")
+
+    os.makedirs("./temp", exist_ok=True)
+    tts.save_audio(wav, "./temp/test_output.wav")
+    print(f"Saved to ./temp/test_output.wav")
+
+    # Play audio
+    if shutil.which("aplay"):
+        subprocess.run(["aplay", "-q", "./temp/test_output.wav"], check=False)
+    else:
+        if sys.platform == "darwin": subprocess.run(["afplay", "./temp/test_output.wav"])
+        elif sys.platform.startswith("win"): subprocess.run(["powershell", "-c", f'(New-Object Media.SoundPlayer "./temp/test_output.wav").PlaySync()'])
+        else: print("No known audio player found; install aplay or ffplay.")
+
+
+if __name__ == "__main__":
+#    import uvicorn
+    tts = init_tts()
+    test_audio(tts)

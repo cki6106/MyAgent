@@ -1,0 +1,435 @@
+"""CLI entry point for the Supertonic TTS pipeline.
+
+Usage:
+    uv run main.py "Hello world"
+    uv run main.py "Hello world" --voice F4 --lang en --speed 1.0 --steps 8
+    uv run main.py "Hello world" --output hello.wav  # save to custom path
+    uv run main.py "Hello world" --no-playback        # synthesize without playing
+    uv run main.py "Hello world" --no-silence          # skip silence trimming
+    uv run main.py --texts file.txt                    # read texts from file (one per line)
+    uv run main.py --batch "text1" "text2" "text3"     # multiple texts
+"""
+import argparse
+import asyncio
+import json
+import sys
+import os
+import httpx
+import time
+from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple
+
+from tts import (
+    AgentInfo,
+    DataStream,
+    TextToSpeech,
+    TTSManager,
+    flush_accumulator,
+    init_tts,
+    test_audio,
+)
+
+# ── HTTP helpers ──────────────────────────────────────────────────────────────
+
+DEFAULT_HOST = os.environ.get("LLM_HOST", "http://127.0.0.1:8080")
+API_KEY = os.environ.get("LLM_API_KEY", "")
+API_MODEL = os.environ.get("LLM_MODEL", "Qwen3.6-28B-REAP20-A3B-Q4_K_M")
+
+
+def _headers() -> dict:
+    """Return auth headers for LLM API."""
+    return {"Authorization": f"Bearer {API_KEY}"} if API_KEY else {}
+
+
+def _build_extended_usage(
+    usage: dict, timings: Optional[dict], elapsed: float
+) -> dict:
+    """Build extended usage dict with timing data from llama.cpp."""
+    result = dict(usage)
+    if timings:
+        prompt_n = timings.get("prompt_n", 0)
+        pred_n = timings.get("predicted_n", 0)
+        prompt_ms = timings.get("prompt_ms", 0)
+        pred_ms = timings.get("predicted_ms", 0)
+        total_time = timings.get("total_time", 0)
+        if prompt_n:
+            result["prompt_per_second"] = prompt_n / (prompt_ms / 1000) if prompt_ms else 0
+        if pred_n:
+            result["predicted_per_second"] = pred_n / (pred_ms / 1000) if pred_ms else 0
+        result["total_ms"] = total_time * 1000
+    else:
+        completion = usage.get("completion_tokens", 0)
+        if completion:
+            result["predicted_ms"] = elapsed * 1000
+            result["predicted_per_second"] = completion / elapsed if elapsed else 0
+    return result
+
+
+# ── Server health check ──────────────────────────────────────────────────────
+
+def check_server(host: str) -> dict:
+    """Check if llama-server is healthy."""
+    url = f"{host.rstrip('/')}/health"
+    start = time.time()
+    try:
+        resp = httpx.get(url, timeout=5.0)
+        elapsed = time.time() - start
+        if resp.status_code == 200:
+            return {"ok": True, "time_ms": round(elapsed * 1000), "detail": resp.text}
+        return {"ok": False, "time_ms": round(elapsed * 1000), "detail": f"HTTP {resp.status_code}"}
+    except httpx.ConnectError:
+        elapsed = time.time() - start
+        return {"ok": False, "time_ms": round(elapsed * 1000), "detail": "Connection refused"}
+    except Exception as e:
+        elapsed = time.time() - start
+        return {"ok": False, "time_ms": round(elapsed * 1000), "detail": str(e)}
+
+
+# ── format usage for printing ──────────────────────────────────────────────────
+
+def format_usage(usage: Dict[str, int]) -> str:
+    """Format usage/timing data in llama.cpp style."""
+    prompt_ms = usage.get("prompt_ms")
+    predicted_ms = usage.get("predicted_ms")
+    total_ms = usage.get("total_ms")
+    prompt = usage.get("prompt_tokens")
+    completion = usage.get("completion_tokens")
+    prompt_tok_s = usage.get("prompt_per_second")
+    predicted_tok_s = usage.get("predicted_per_second")
+
+    parts = []
+    if prompt_ms is not None and prompt is not None and prompt > 0:
+        d_prompt = prompt_ms / prompt
+        parts.append(f"\nPrompt eval time = {prompt_ms:10.2f} ms / {prompt:5d} tokens ( {d_prompt:6.2f} ms/t, {prompt_tok_s or 0:8.2f} t/s )")
+    if predicted_ms is not None and completion is not None and completion > 0:
+        d_completion = predicted_ms / completion
+        parts.append(f"       eval time = {predicted_ms:10.2f} ms / {completion:5d} tokens ( {d_completion:6.2f} ms/t, {predicted_tok_s or 0:8.2f} t/s )")
+    if total_ms is not None:
+        parts.append(f"      total time = {total_ms:10.2f} ms")
+    return "".join(parts)
+
+
+# ── LLM chat with streaming yield ─────────────────────────────────────────────
+
+async def _chat_stream_yield_async(
+    url: str, payload: dict, headers: dict
+) -> AsyncGenerator[Tuple[str, Optional[dict]], None]:
+    """Async stream mode generator: yields (token_chunk, usage_or_none) for each SSE event.
+
+    Usage is consumed as tokens are yielded (streaming). Final yield includes
+    completed text + final usage (if available).
+    """
+    text_parts: List[str] = []
+    usage: Dict[str, int] = {}
+    timings: Optional[dict] = None
+    prompt_tokens: Optional[int] = None
+    generated_tokens: Optional[int] = None
+
+    async with httpx.AsyncClient(timeout=300.0) as client:
+        async with client.stream("POST", url, json=payload, headers=headers) as resp:
+            resp.raise_for_status()
+
+            async for line in resp.aiter_lines():
+                if not line:
+                    continue
+                line = line.strip()
+
+                if line == "data: [DONE]" or line == "[DONE]":
+                    done_data = line[len("data: "):].strip() if line.startswith("data: ") else line
+                    if done_data and done_data != "[DONE]":
+                        try:
+                            done_event = json.loads(done_data)
+                            if done_event.get("usage"):
+                                usage = done_event["usage"]
+                            if done_event.get("timings"):
+                                timings = done_event["timings"]
+                                prompt_tokens = timings.get("prompt_n")
+                                generated_tokens = timings.get("predicted_n")
+                        except json.JSONDecodeError:
+                            pass
+                    break
+
+                if line.startswith("data: "):
+                    line = line[len("data: "):]
+                if not line or line == "[DONE]":
+                    continue
+
+                try:
+                    event = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+
+                if event.get("usage"):
+                    usage = event["usage"]
+                if event.get("timings"):
+                    timings = event["timings"]
+                    if prompt_tokens is None:
+                        prompt_tokens = timings.get("prompt_n")
+                    if generated_tokens is None:
+                        generated_tokens = timings.get("predicted_n")
+
+                choices = event.get("choices", [])
+                if not choices:
+                    continue
+
+                delta = choices[0].get("delta", {})
+                token = delta.get("content")
+                if token:
+                    text_parts.append(token)
+                    yield token, None
+
+    elapsed = time.time()
+    if usage:
+        usage = _build_extended_usage(usage, timings, elapsed)
+    elif prompt_tokens is not None or generated_tokens is not None:
+        total = (prompt_tokens or 0) + (generated_tokens or 0)
+        usage = _build_extended_usage(
+            {
+                "total_tokens": total,
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": generated_tokens,
+            },
+            timings,
+            elapsed,
+        )
+    yield "".join(text_parts), usage
+
+
+def chat_with_llm_stream(
+    host: str,
+    messages: List[dict],
+    temperature: float = 0.1,
+    max_tokens: int = 2048,
+) -> AsyncGenerator[Tuple[str, Optional[dict]], None]:
+    """Async streaming chat generator: yields (text_or_token, usage_or_none).
+
+    Each SSE chunk is yielded immediately. Final yield returns
+    (full_text, final_usage).
+    """
+    url = f"{host.rstrip('/')}/v1/chat/completions"
+    payload = {
+        "model": API_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "stream": True,
+    }
+    headers = _headers()
+    return _chat_stream_yield_async(url, payload, headers)
+
+
+async def chat_with_llm(
+    host: str,
+    messages: List[dict],
+    temperature: float = 0.1,
+    max_tokens: int = 2048,
+) -> Tuple[str, Dict[str, int]]:
+    """Async non-streaming convenience wrapper."""
+    full_text_parts: List[str] = []
+    usage: Dict[str, int] = {}
+    async for text_or_token, u in chat_with_llm_stream(host, messages, temperature, max_tokens):
+        full_text_parts.append(text_or_token)
+        if u:
+            usage = u
+    full_text = "".join(full_text_parts)
+    token_count = len(full_text)
+    if usage.get("completion_tokens") == 0 and token_count:
+        usage["completion_tokens"] = token_count
+    if usage.get("total_tokens") == 0 and token_count:
+        usage["total_tokens"] = token_count
+    return full_text, usage
+
+
+# ── Sentence-boundary TTS flusher ─────────────────────────────────────────────
+
+async def interactive_loop(tts, agent_info):
+    """Interactive chat loop with sentence-boundary TTS streaming."""
+    print("Checking LLM server health...")
+    health = check_server(DEFAULT_HOST)
+    if not health["ok"]:
+        print(f"LLM server unhealthy: {health['detail']}")
+        print("(Continuing anyway — errors will be reported per-request)")
+    else:
+        print(f"LLM server OK ({health['time_ms']}ms)")
+
+    print("\nType messages. TTS starts as soon as tokens arrive.")
+    print("Press Ctrl+C to exit.\n")
+
+    PROMPT = "\x1b[32m>>>\x1b[0m "
+    AI_PROMPT = "\x1b[33mAI\x1b[0m: "
+
+    history = []
+    total_requests = 0
+    total_latency_ms = 0.0
+
+    manager = TTSManager(tts, tmp_dir="./temp")
+    await manager.start()
+
+    try:
+        while True:
+            try:
+                user_input = input(PROMPT)
+            except (EOFError, KeyboardInterrupt):
+                print("\nExiting...")
+                break
+
+            text = user_input.strip()
+            if not text:
+                continue
+
+            if text.startswith("/"):
+                cmd = text.lower().split(maxsplit=1)[0]
+                if cmd in ("/quit", "/exit"):
+                    print("Exiting...")
+                    break
+                if cmd == "/clear":
+                    history = []
+                    print("History cleared.")
+                    continue
+                if cmd == "/status":
+                    stats = manager.buffer.get_stats()
+                    print(f"Streams: {stats['total_streams']}, "
+                          f"max_parallel: {stats['max_stream_count']}")
+                    continue
+                if cmd == "/history":
+                    for msg in history:
+                        role = "user" if msg["role"] == "user" else "AI"
+                        print(f"[{role}]: {msg['content'][:80]}")
+                    continue
+                print(f"Unknown command: {cmd}")
+                continue
+
+            total_requests += 1
+            start = time.time()
+            print(f"\n{AI_PROMPT}", end="", flush=True)
+
+            messages = (
+                [{"role": "system", "content": "You are a helpful assistant."}] + history
+            )
+            messages.append({"role": "user", "content": text})
+
+            full_response = ""
+            last_usage = {}
+            gen = chat_with_llm_stream(DEFAULT_HOST, messages, temperature=0.1, max_tokens=2048)
+
+            # Accumulator for sentence-boundary flushing
+            accumulated = ""
+
+            async for token, usage in gen:
+                if token:
+                    full_response += token
+                    accumulated += token
+                    print(token, end="", flush=True)
+
+                    # Check if token completes a sentence
+                    if token[-1] in '.!?。！?？':
+                        await flush_accumulator(accumulated, manager, agent_info)
+                        accumulated = ""
+
+                if usage:
+                    last_usage = usage
+
+            # Flush remaining text (incomplete sentence at end of response)
+            if accumulated:
+                await flush_accumulator(accumulated, manager, agent_info)
+                accumulated = ""
+
+            elapsed = time.time() - start
+            total_latency_ms += elapsed * 1000
+
+            # Print usage stats
+            if last_usage:
+                print(format_usage(last_usage))
+
+            # Add to history
+            history.append({"role": "user", "content": text})
+            history.append({"role": "assistant", "content": full_response})
+
+            print()
+
+    finally:
+        await manager.stop()
+
+    # Final stats
+    stats = manager.buffer.get_stats()
+    avg_latency = total_latency_ms / total_requests if total_requests > 0 else 0
+    print(f"\nSession: {total_requests} requests, avg {avg_latency:.0f}ms")
+    print(f"Pipeline: {stats['total_streams']} streams, "
+          f"max_parallel={stats['max_stream_count']}")
+
+
+# ── Batch TTS ─────────────────────────────────────────────────────────────────
+
+async def run_pipeline(tts, agent_info, texts):
+    """Run the TTS pipeline for batch texts."""
+    manager = TTSManager(tts, tmp_dir="./temp")
+    await manager.start()
+    try:
+        for i, text in enumerate(texts):
+            stream = DataStream(
+                agent_info=agent_info,
+                text_to_speech=TextToSpeech(text=text),
+            )
+            await manager.enqueue(stream)
+            print(f"Enqueued stream {i + 1}: {text[:50]}...")
+    finally:
+        await manager.stop()
+    stats = manager.buffer.get_stats()
+    print(f"\nPipeline stats: {stats}")
+
+
+# ── main ──────────────────────────────────────────────────────────────────────
+
+def main():
+    parser = argparse.ArgumentParser(description="Supertonic TTS pipeline CLI")
+    parser.add_argument("text", nargs="?", help="Text to synthesize (default: interactive mode)")
+    parser.add_argument("--voice", default="F1", help="Voice style (default: F1)")
+    parser.add_argument("--lang", default="na", help="Language: na, ko, en (default: na)")
+    parser.add_argument("--speed", type=float, default=1.05, help="Speed multiplier (default: 1.05)")
+    parser.add_argument("--steps", type=int, default=8, help="Total synthesis steps (default: 8)")
+    parser.add_argument("--output", default=None, help="Output WAV file path")
+    parser.add_argument("--no-playback", action="store_true", help="Skip playback")
+    parser.add_argument("--no-silence", action="store_true", help="Skip silence trimming")
+    parser.add_argument("--texts", default=None, help="File with texts (one per line)")
+    parser.add_argument("--batch", nargs="+", help="Multiple texts for batch processing")
+    parser.add_argument("--silence", type=float, default=0.3, help="Silence duration between sentences (default: 0.3)")
+    args = parser.parse_args()
+
+    tts = init_tts()
+    test_audio(tts)
+    
+    agent_info = AgentInfo(
+        agent_id="cli-agent",
+        voice_style=args.voice,
+        total_steps=args.steps,
+        speed=args.speed,
+        lang=args.lang,
+        silence_duration=args.silence,
+    )
+
+    if args.texts:
+        try:
+            with open(args.texts) as f:
+                texts = [line.strip() for line in f if line.strip()]
+        except FileNotFoundError:
+            print(f"Error: file not found: {args.texts}")
+            sys.exit(1)
+        except IOError as e:
+            print(f"Error reading file: {e}")
+            sys.exit(1)
+    elif args.batch:
+        texts = args.batch
+    elif args.text:
+        texts = [args.text]
+    else:
+        texts = None  # triggers interactive mode
+
+    if texts is not None:
+        asyncio.run(run_pipeline(tts, agent_info, texts))
+    else:
+        asyncio.run(interactive_loop(tts, agent_info))
+
+    print("Done.")
+
+
+if __name__ == "__main__":
+    main()

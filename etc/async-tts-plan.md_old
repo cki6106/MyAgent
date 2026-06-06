@@ -1,0 +1,298 @@
+# Async TTS Pipeline — Implementation Plan
+
+## Goal
+
+Replace direct `agent_tts.synthesize()` calls in `main.py` with a ring-buffer pipeline:
+`main → ring_buffer → async worker → synthesize → send audio to client`.
+
+Supports per-stream metadata (`agent_id`, `voice_style`, `total_steps`, `speed`, `lang`, `text`).
+Enables flush (abort remaining), statistics tracking, and backpressure.
+
+---
+
+## Phase 1: Define data types (new file `engine/tts_types.py`)
+
+### 1.1 Create `TTSDataStream` TypedDict
+
+```python
+from typing import TypedDict
+
+class AgentInfo(TypedDict):
+    agent_id: str
+    voice_style: str
+    total_steps: int
+    speed: float
+    lang: str
+
+class TextToSpeech(TypedDict):
+    text: str
+
+class TTSDataStream(TypedDict):
+    agent_info: AgentInfo
+    text_to_speech: TextToSpeech
+```
+
+- Single file. No class overhead. TypedDict for type checking.
+- Placed in `engine/tts_types.py` (next to `tts_engine.py`).
+
+---
+
+## Phase 2: Implement RingBuffer (new file `engine/tts_ring_buffer.py`)
+
+### 2.1 Class: `TTSRingBuffer`
+
+**State:**
+```
+current_stream_count: int  # active streams (0 = idle)
+max_stream_count: int      # max observed current_stream_count
+max_tts_size: int          # max text length of any single TTS chunk
+total_tts_size: int        # running sum of text lengths during active stream
+```
+
+**Async methods:**
+
+| Method | Description |
+|--------|-------------|
+| `send(stream: TTSDataStream)` | Push stream into buffer. Acquire mutex. Increment `current_stream_count`. Update stats. Notify worker. Release mutex. |
+| `receive() -> TTSDataStream | None` | Await item from buffer. If buffer empty, await notification. On receive, decrement `current_stream_count`. Update stats (total_tts_size, max_tts_size). Check if count went 1→0 → update `max_total_tts_size`, reset `total_tts_size`. Return item or None on flush. |
+| `flush_ring_buffer()` | Set flag. Drain buffer items (discard). Set `current_stream_count = 0`. Wake worker. |
+| `get_stats() -> dict` | Return `{max_stream_count, max_tts_size, max_total_tts_size, current_stream_count}`. |
+| `close()` | Set done flag. Wake worker. Worker exits loop. |
+
+**Implementation details:**
+
+- Use `asyncio.Queue` as underlying storage (maxsize=10 for backpressure).
+- Use `asyncio.Lock` for mutex on `current_stream_count` and stats updates.
+- Use `asyncio.Event` for worker notification on each `send()`.
+- `receive()` returns `None` when `flush_ring_buffer()` was called — worker should check `current_stream_count == 0` and drop remaining items.
+
+**Stats rules (exact):**
+
+```
+on send():
+  current_stream_count += 1
+  max_stream_count = max(max_stream_count, current_stream_count)
+  tts_size = len(stream.text_to_speech.text)
+  max_tts_size = max(max_tts_size, tts_size)
+  total_tts_size += tts_size
+
+on receive():
+  current_stream_count -= 1
+  if current_stream_count == 0 (was 1):
+    max_total_tts_size = max(max_total_tts_size, total_tts_size)
+    total_tts_size = 0
+```
+
+---
+
+## Phase 3: Implement async TTS worker (new method in `SupertonicTTSEngine`)
+
+### 3.1 Add `start_worker()` method
+
+```python
+async def start_worker(self, ring_buffer: TTSRingBuffer) -> asyncio.Task:
+    """Start the async TTS worker loop. Returns the task."""
+    self._ring_buffer = ring_buffer
+    self._worker_task = asyncio.create_task(self._tts_worker_loop())
+    return self._worker_task
+```
+
+### 3.2 Worker loop: `_tts_worker_loop()`
+
+```
+while not self._worker_done:
+    stream = await self._ring_buffer.receive()
+    if stream is None:
+        # flush signaled — drain remaining and exit loop
+        break
+    agent_info = stream.agent_info
+    text = stream.text_to_speech.text
+    # resolve voice_style, language, speed, steps from agent_info
+    audio_bytes = await self.synthesize(
+        text=text,
+        language=agent_info.lang,
+        total_steps=agent_info.total_steps,
+        speed=agent_info.speed,
+        voice_style=agent_info.voice_style,
+    )
+    # emit audio event (callback or queue)
+    await self._on_audio_ready(stream.agent_info.agent_id, audio_bytes)
+```
+
+### 3.3 Add `_on_audio_ready` callback mechanism
+
+- Use an `asyncio.Queue` (maxsize=5) per agent: `audio_queues: dict[str, asyncio.Queue[bytes]]`.
+- Worker puts audio bytes into the agent's queue after synthesis.
+- Main.py reads from this queue to forward to client.
+
+### 3.4 Add `stop_worker()` method
+
+```python
+async def stop_worker(self):
+    self._worker_done = True
+    await self._ring_buffer.close()
+    if self._worker_task:
+        self._worker_task.cancel()
+        try:
+            await self._worker_task
+        except asyncio.CancelledError:
+            pass
+```
+
+### 3.5 Update `synthesize()` signature
+
+Add optional `voice_style` parameter to `synthesize()`:
+
+```python
+async def synthesize(
+    self,
+    text: str,
+    language: str = "na",
+    total_steps: Optional[int] = None,
+    speed: Optional[float] = None,
+    voice_style: Optional[str] = None,
+) -> bytes:
+```
+
+- If `voice_style` provided, use it for this call only (overrides `self.default_voice`).
+- Keep backward compatibility — existing callers pass no voice_style.
+
+---
+
+## Phase 4: Wire into main.py
+
+### 4.1 Create ring buffer at startup
+
+```python
+ring_buffer = TTSRingBuffer()
+```
+
+### 4.2 Start worker per agent
+
+```python
+for agent_id, engine in tts_engines.items():
+    await engine.start_worker(ring_buffer)
+```
+
+### 4.3 Replace TTS call in response handler
+
+Replace the block at `main.py` line ~455-475:
+
+**Before:**
+```python
+audio_task = asyncio.create_task(agent_tts.synthesize(response_text))
+```
+
+**After:**
+```python
+stream = TTSDataStream(
+    agent_info=AgentInfo(
+        agent_id=agent_id,
+        voice_style=agent_tts.default_voice,
+        total_steps=agent_tts.total_steps,
+        speed=agent_tts.speed,
+        lang="na",  # resolve from config
+    ),
+    text_to_speech=TextToSpeech(text=response_text),
+)
+
+# Put into per-agent audio queue
+audio_queue: asyncio.Queue[bytes] = agent_tts.audio_queues.get(agent_id)
+if audio_queue:
+    asyncio.create_task(ring_buffer.send(stream))
+```
+
+### 4.4 Add audio forwarder task per agent
+
+```python
+async def _forward_audio(client_id: str, audio_queue: asyncio.Queue[bytes]):
+    while True:
+        audio_bytes = await audio_queue.get()
+        if audio_bytes is None:  # sentinel = stop
+            break
+        await _send_audio(client_id, audio_bytes, websocket)
+```
+
+- Start one `_forward_audio` task per connected client.
+- Stop on client disconnect (send `None` sentinel to queue).
+
+### 4.5 Cleanup on shutdown
+
+```python
+for engine in tts_engines.values():
+    await engine.stop_worker()
+await ring_buffer.close()
+```
+
+---
+
+## Phase 5: Flush/abort support
+
+### 5.1 Flush from main.py
+
+When user interrupts or new response arrives mid-TTS:
+
+```python
+await ring_buffer.flush_ring_buffer()
+# drain audio queue for affected agent
+while not audio_queue.empty():
+    audio_queue.get_nowait()
+    audio_queue.task_done()
+```
+
+### 5.2 Worker handles flush
+
+Worker loop checks `receive() == None`. On None:
+- Break out of loop (stop processing).
+- Put `None` sentinel into agent's audio queue to signal forwarder to stop.
+
+---
+
+## Phase 6: Statistics endpoint (optional)
+
+### 6.1 Add stats route
+
+```python
+@app.get("/api/tts-stats")
+async def get_tts_stats():
+    return ring_buffer.get_stats()
+```
+
+- Returns JSON: `{max_stream_count, max_tts_size, max_total_tts_size, current_stream_count}`.
+
+---
+
+## File changes summary
+
+| File | Action |
+|------|--------|
+| `engine/tts_types.py` | **CREATE** — TypedDict definitions |
+| `engine/tts_ring_buffer.py` | **CREATE** — TTSRingBuffer class |
+| `engine/supertonic_tts.py` | **MODIFY** — add `voice_style` param, `start_worker()`, `stop_worker()`, `_tts_worker_loop()`, `audio_queues` |
+| `main.py` | **MODIFY** — create ring buffer, wire send/receive, replace synthesize call, add audio forwarder, cleanup |
+| `async-tts-plan.md` | this file |
+
+---
+
+## Implementation order
+
+1. `engine/tts_types.py` — types (5 min)
+2. `engine/tts_ring_buffer.py` — ring buffer (30 min)
+3. Update `engine/supertonic_tts.py` — worker + audio queues (30 min)
+4. Update `main.py` — wire everything (30 min)
+5. Flush/interrupt tests (15 min)
+6. Stats endpoint (5 min)
+
+**Total: ~2 hours**
+
+---
+
+## Risks & mitigations
+
+| Risk | Mitigation |
+|------|------------|
+| Race: flush during receive | Lock covers both count and buffer drain. receive() checks done flag under lock. |
+| Audio queue backlog on slow client | Queue maxsize=5. If full, drop oldest audio or block send (prefer drop with warning). |
+| Worker crash | Wrap worker loop in try/except. Log error. Don't crash main event loop. |
+| Multiple responses overlap | Ring buffer queue handles ordering. Each stream is independent. Flush aborts previous. |
+| Backpressure | asyncio.Queue(maxsize=10) blocks send() when buffer full. Main loop waits. |

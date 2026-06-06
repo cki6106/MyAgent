@@ -1,0 +1,21 @@
+# Ubiquitous Language
+
+- `tool` — primitive function callable by agent (read_file, edit_file, bash...).
+- `tool registry` — mapping: name → ToolDef(name, description, permissions, params, handler).
+- `tool descriptor` — contract payload sent to model; name, description, parameters.
+- `sub-agent` — isolated harness instance with own session + restricted toolset + focused prompt.
+- `archetype` — sub-agent preset: explore / general / verify.
+- `permission` — access tier: READ, WORKSPACE, FULL.
+- `session` — append-only JSONL log for one run, replayable for resume.
+- `context` — ordered message list fed to model each turn.
+- `context compaction` — older messages summarized once length > threshold.
+- `system prompt` — assembled scaffold + ancenstry instruction files + live tool descriptors.
+- `hook` — lifecycle seam. Pre = allow/deny. Post = audit only.
+- `deep module` — small public surface, large hidden implementation.
+- `grey box` — interface inspected by human; internals delegated to AI.
+- `LLMClient` — injectable interface behind model calls for testability.
+- `tool call` — model output requesting structured tool execution.
+- `stop_reason` — model termination signal: `end_turn` or `tool_call` .
+- `TokenUsage` — dataclass: `prompt_tokens`, `completion_tokens`.
+- `workspace` — directories agent may read/write/edit without FULL approval.
+- `max_iterations` — loop cap preventing infinite running.

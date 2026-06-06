@@ -1,0 +1,282 @@
+
+An agent harness is a fixed architecture that transforms a model into an agent capable of taking action and iterating towards a solution, unlike frameworks which require manual assembly. This video breaks down the nine essential components of a harness, from its core while-loop to crucial safety and permission layers, offering a clear distinction for anyone building AI agents.
+
+https://www.youtube.com/watch?v=nWzXyjXCoCE
+
+Table of Contents
+1. Understanding Agent Harnesses
+1.1. Defining an Agent Harness
+1.2. Harnesses vs. Frameworks
+2. Nine Essential Components of a Modern Harness
+2.1. Core Operational Components
+2.2. Tools, Skills, and Agents
+2.3. Built-in Capabilities and Memory
+2.4. Prompting, Extensibility, and Safety
+3. Building a Minimal Harness in Python
+3.1. Core Engine and Context
+3.2. Tool and Skill Management
+3.3. Built-in Primitives and Memory
+3.4. Dynamic Prompts, Hooks, and Permissions
+
+
+1. Understanding Agent Harnesses
+
+An agent harness is a fixed architecture that transforms a language model into an agent capable of taking action and iterating towards a solution, unlike frameworks which require manual assembly.
+
+
+1.1. Defining an Agent Harness
+captureSource
+
+    The term "agent harness" is often used without a clear, agreed-upon definition, even by those building agents.
+
+    A harness is fundamentally a fixed architecture that turns a model into an agent.
+
+    Models, like modern LLMs, are typically one-shot text generators that answer a question and stop.
+
+    A harness provides the model with the ability to take action, observe the results of those actions, and continue working until a problem is solved.
+
+    The relationship can be understood as the model being the engine, and the harness being the car that makes it an agent.
+
+    Examples of harnesses include agentic coding tools like Codex, Cursor, Cloud Code, and Windswept, which were built to solve the specific problem of making models write and edit code within a real repository.
+
+
+1.2. Harnesses vs. Frameworks
+captureSource
+
+    Frameworks like LangChain, LangGraph, AutoGen, and CrewAI are distinct from harnesses.
+
+    The terms "harness" and "framework" are currently being used interchangeably, causing confusion.
+
+    Frameworks provide abstractions such as state crafts, chains, memory connections, and retrievers.
+
+    With frameworks, the user, acting as the architect, must manually connect these pieces together.
+
+    In contrast, a harness operates from the opposite direction, with no manual assembly step required.
+
+    A harness ships a working agent, essentially a while loop with a tool registry and a permission layer, where everything is pre-wired.
+
+    Frameworks are designed for a human to assemble an agent, while a harness is built for the agent itself to perform a task, with the human only needing to provide the goal.
+
+
+2. Nine Essential Components of a Modern Harness
+
+A modern agent harness is composed of nine key components that enable an AI model to function as an autonomous agent.
+
+
+2.1. Core Operational Components
+captureSource
+
+    While Loop: This is the foundational iteration loop that drives the harness.
+
+        The model reads its system prompt, decides which tool to use, executes the tool, feeds the result back into the context, and repeats the process until a text-only response is generated or a maximum iteration limit is reached.
+
+        This loop applies to both text-only and multimodal models.
+
+    Context Management: This component handles the growing context window of the language model.
+
+        As more messages and tool calls occur, the harness must decide what to keep, what to summarize, and what to discard to stay within the model's token limit.
+
+        For example, Cloud Code uses a compaction process where recent messages remain verbatim, while older ones are summarized when nearing a token budget (e.g., 80-90% of 1 million tokens).
+
+        Improper context management can lead to negative consequences.
+
+
+2.2. Tools, Skills, and Agents
+captureSource
+
+    Skills and Tools: Tools are basic functions like reading/editing files or running bash commands.
+
+        Skills are a higher layer that encodes organizational knowledge, often found in model files.
+
+        Tools are universal, while skills are specific to a team or workflow.
+
+    Registry: This component lists available tools and skills, their required permissions, and how calls are dispatched.
+
+    Sub-Agent Management: For tasks that are too large or parallel for a single conversation, the harness can create sub-agents.
+
+        Each sub-agent operates in isolation with its own session, restricted tools, and a focused system prompt for a specific task.
+
+        The pattern involves spanning, restricting, and collecting outputs from these sub-agents.
+
+
+2.3. Built-in Capabilities and Memory
+captureSource
+
+    Built-in Skills: Every harness comes with a baseline set of essential skills that work out-of-the-box.
+
+        These include file operations (read, write, edit, search) and code navigation, which are non-negotiable for coding agents.
+
+        Modern harnesses also include high-level skills like making Git commits, opening pull requests, or running test results.
+
+        Some built-in skills may be specific to the harness vendor.
+
+    Session Persistence (Memory): This ensures that long agent sessions are stateful and can be resumed if the process crashes.
+
+        Harnesses typically use append-only JSON or Markdown files to store state, with each message, tool result, or event on a new line.
+
+        This allows the session to be resumed exactly where it left off.
+
+        Some designs separate session management from the harness itself.
+
+
+2.4. Prompting, Extensibility, and Safety
+captureSource
+
+    System Prompt Assembly: The system prompt is not static; it's a dynamic pipeline.
+
+        The harness can dynamically assemble the system prompt by looking for specific instruction files (e.g., cloud.md, agents.md) in ancestor directories.
+
+        Care must be taken, as dynamically adding components can break caching mechanisms used by harnesses.
+
+    Lifecycle Hooks: These provide extensibility by allowing custom logic to be injected before or after a tool runs.
+
+        Pre-tool hooks fire before a tool executes, receiving the tool name and input, and can allow, deny, or modify the call.
+
+        Post-tool hooks run after a tool completes, allowing inspection of the results.
+
+        Hooks enable intercommunication between different harnesses and are how enterprises adopt them.
+
+    Permissions and Safety: This layer distinguishes useful tools from dangerous ones.
+
+        Harnesses define a hierarchy of permission modes (e.g., read-only, workspace, full access).
+
+        Each tool declares its minimum required permission, which the harness enforces before execution.
+
+        For tools like bash, commands are dynamically classified (e.g., list files is read-only, delete requires full access) by parsing the command string.
+
+        Interactive approvals allow the agent to pause and ask the user for confirmation before executing potentially dangerous actions.
+
+
+3. Building a Minimal Harness in Python
+
+This section details the construction of a basic agent harness in Python, demonstrating the practical implementation of the nine core components.
+
+
+3.1. Core Engine and Context
+captureSource
+
+    The while loop serves as the main engine, controlling all operations, assembling the system prompt, and initiating the iteration process.
+
+    Within each iteration, the context is compacted if it exceeds a defined limit.
+
+    The loop also manages tool calls, sub-agent interactions, and includes a cap on the number of iterations to prevent infinite execution.
+
+    The code implements simple context management through compaction, summarizing older conversations when the history grows too large.
+
+    Design decisions regarding what to include in tool calls (everything vs. just input/output) are architectural choices.
+
+
+3.2. Tool and Skill Management
+captureSource
+
+    A simple tool and skills registry is implemented.
+
+        Each tool is defined by a data class including its name, required permissions, a handler function, and a description.
+
+        The registry is a dictionary mapping tool names to their definitions.
+
+        Functions are provided to register new tools, retrieve tools for dispatch, and return descriptors (name, permissions, description) for the model.
+
+    Skills are registered similarly to tools, with their handlers reading a markdown file at invocation time.
+
+    Sub-agents can be implemented with different archetypes, each having its own permission levels, restricted tool list, and focused system prompt.
+
+
+3.3. Built-in Primitives and Memory
+captureSource
+
+    Built-in primitives are essential, non-negotiable tools for any coding harness, such as reading files and running bash commands.
+
+        These primitives must use pure standard libraries to enable the model to take actions reliably.
+
+    A simple reference implementation for session memory (persistence) is provided.
+
+        Every event generated by the agent is written as a single line of JSON to disk, ensuring durability.
+
+        The replay method reconstructs the full session by reading the append-only log.
+
+        Multiple runs of the harness can share the same log without conflict, and the log persists even if the harness crashes.
+
+
+3.4. Dynamic Prompts, Hooks, and Permissions
+captureSource
+
+    System prompt assembly allows for dynamic loading of content into the system prompt, such as agents.md or cloud.md, by reading files from a directory.
+
+        The order of assembly matters; static parts should come first, followed by dynamic content, to avoid breaking prefix caching.
+
+    Hooks are used for extensibility and come in two types:
+
+        Pre-tool hooks fire before a tool runs and can allow, deny, or modify the call.
+
+        Post-tool hooks run after a tool completes and can audit the output but cannot block it.
+
+    Permissions and safety are managed by each tool declaring its minimum required permissions (read, workspace, or full).
+
+        The harness dynamically classifies commands to determine their safety and required permissions.
+
+        Safe commands like list or grep remain read-only, while dangerous commands like delete or shutdown require full access.
+
+        Commands not explicitly classified are granted workspace-level access.
+
+        Static rules are supplemented by interactive approvals, where the agent pauses to ask the user for explicit consent before executing destructive actions.
+
+####################################### ignore #################################
+** ignore **
+
+review tts.py ( supertonic 3 implementation )
+
+add a fifo queue buffer and async play_sound to tts.py.
+each data stream consist of agent_info, text_to_speech,
+	agent_info = { agent_id, voice_style, total_steps, speed, lang },
+	text_to_speech = { text }.
+
+main ---(send data_stream ) ---> queue_buffer ---( receive data_stream )--> async tts.
+
+queue_buffer maintains mutex for:
+	flush_queue_buffer() : current_stream_count to zero for aborting remaining tts process.
+	current_stream_count : +1 by main(send data_stream), -1 by async tts( receive data_stream ).
+	queue buffer control ( send and receive data_stream ).
+	/* for statistical purpose */
+	max_stream_count : maximum value of current_stream_count, no flushing.
+	max_tts_size : maximum value of each text_to_speech, no flushing.
+	total_tts_size : sum each tts_size during current_stream_count > 0,
+	max_total_tts_size : maximum value of total_tts_size. update whenever current_stream_count becomes zero from one and set total_tts_size to zero.
+	
+make a async-tts-plan.md which is step-by-step detailed implementation plan for adding the above functionality.
+
+
++==================================================================================================================================
+
+qwen 3.6 28b-reap20,  glm 4.7 flash-reap-23b
+
+assume you are implementing the code based on harness-plan.md. find any pre-requirements.
+
+1. make main.py from scratch.
+2. ignore tts.py for now. tts.py is for future upgrade.
+3. need a runnable e2e demo (demo/run_demo.py) + tests.
+4. complete in-place using TDD (tests first).
+
+1. ignore current main.py, start from scratch.
+2. demo/main.py, design a trivial but meaningful sample.
+3. unit tests only.
+4. replace httpx calls with an injectable LLMClient interface.
+5. run as python main.py
+
+
++================================================================================================================================
++================================================================================================================================
+
+I've created a robust, production-ready `mcp_server.py` for you. It moves beyond the basic scaffold by including fully typed tools for file I/O, bash execution, and git status, along with workspace resource endpoints.
+
+**Key updates in `mcp_server.py`:**
+- **Tools:** `read_file`, `write_file`, `edit_file`, `search_files`, `bash`, and `git_status` are now implemented as MCP tools with error handling.
+- **Resources:** `workspace://root` (shows current file tree) and `harness://config` (exposes relevant environment variables).
+- **Structure:** Uses the modern `mcp.server.Server` async interface and `stdio` transport by default.
+
+**Next Steps:**
+1. **Add the dependency:** Run `uv add mcp` (or `pip install mcp`).
+2. **Test it:** Run `python mcp_server.py` and connect via an MCP client (like Claude Desktop or the CLI).
+
+Let me know if you want to add specific harness logic (like your `AgentHarness` tool execution loop) directly into the server!
+
